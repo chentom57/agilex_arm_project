@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+"""Interactive supervisor: gate control, disable and verify before launch shutdown."""
+import os
+import math
+import select
+import signal
+import subprocess
+import sys
+import termios
+import tty
+import time
+
+import rclpy
+from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus
+from rclpy.node import Node
+from rclpy.action import ActionClient
+from control_msgs.action import FollowJointTrajectory
+from sensor_msgs.msg import JointState
+from trajectory_msgs.msg import JointTrajectoryPoint
+from std_srvs.srv import SetBool
+
+
+class StopSupervisor(Node):
+    def __init__(self, has_gripper=True):
+        super().__init__('piper_safe_shutdown')
+        self.has_gripper = has_gripper
+        self.gate = self.create_client(SetBool, '/control_enable')
+        self.enable = self.create_client(SetBool, '/enable_agx_arm')
+        self.latest = None
+        self.feedback_joints = None
+        self.command_joints = None
+        self.feedback_received = 0.0
+        self.command_received = 0.0
+        self.create_subscription(JointState, '/feedback/joint_states', self._feedback, 10)
+        self.create_subscription(JointState, '/control/joint_states', self._command, 10)
+        self.arm_trajectory = ActionClient(self, FollowJointTrajectory, '/arm_controller/follow_joint_trajectory')
+        self.gripper_trajectory = ActionClient(self, FollowJointTrajectory, '/gripper_controller/follow_joint_trajectory')
+        self.subscription = self.create_subscription(
+            DiagnosticArray, '/feedback/motor_status', self._motor_status, 10)
+
+    def _feedback(self, msg):
+        self.feedback_joints = msg
+        self.feedback_received = time.monotonic()
+
+    def _command(self, msg):
+        self.command_joints = msg
+        self.command_received = time.monotonic()
+
+    @staticmethod
+    def joint_positions(msg, names):
+        if msg is None or len(msg.name) != len(msg.position) or len(set(msg.name)) != len(msg.name):
+            return None
+        values = dict(zip(msg.name, msg.position))
+        if any(name not in values or not math.isfinite(values[name]) for name in names):
+            return None
+        return [values[name] for name in names]
+
+    def wait_joint_values(self, kind, names, timeout=15.0):
+        deadline = time.monotonic() + timeout
+        while rclpy.ok() and time.monotonic() < deadline:
+            rclpy.spin_once(self, timeout_sec=0.1)
+            msg = self.feedback_joints if kind == 'feedback' else self.command_joints
+            received = self.feedback_received if kind == 'feedback' else self.command_received
+            positions = self.joint_positions(msg, names)
+            if positions is not None and time.monotonic() - received < 0.5:
+                return positions
+        raise RuntimeError(f'No fresh complete {kind} joint state for {names}')
+
+    def align_mock_controller(self, client, names, target):
+        if not client.wait_for_server(timeout_sec=15.0):
+            raise RuntimeError(f'{names}: controller action unavailable')
+        goal = FollowJointTrajectory.Goal()
+        goal.trajectory.joint_names = list(names)
+        point = JointTrajectoryPoint()
+        point.positions = list(target)
+        point.time_from_start.sec = 3
+        goal.trajectory.points = [point]
+        future = client.send_goal_async(goal)
+        rclpy.spin_until_future_complete(self, future, timeout_sec=5.0)
+        if not future.done() or future.exception() is not None:
+            raise RuntimeError('Mock controller goal request failed or timed out')
+        handle = future.result()
+        if not handle.accepted:
+            raise RuntimeError('Mock controller rejected alignment goal')
+        result = handle.get_result_async()
+        rclpy.spin_until_future_complete(self, result, timeout_sec=12.0)
+        if not result.done() or result.exception() is not None:
+            raise RuntimeError('Mock controller alignment timed out; gate remains closed')
+        if result.result().result.error_code != FollowJointTrajectory.Result.SUCCESSFUL:
+            raise RuntimeError('Mock controller alignment failed; gate remains closed')
+
+    def _motor_status(self, msg):
+        self.latest = msg
+
+    def call_state(self, client, label, state):
+        if not client.wait_for_service(timeout_sec=5.0):
+            raise RuntimeError(f'{label}: service unavailable or not ready')
+        if self.count_services(client.srv_name) != 1:
+            raise RuntimeError(f'{label}: expected exactly one service provider')
+        request = SetBool.Request()
+        request.data = state
+        future = client.call_async(request)
+        rclpy.spin_until_future_complete(self, future, timeout_sec=10.0)
+        if not future.done() or future.exception() is not None:
+            raise RuntimeError(f'{label}: service failed or timed out; state unknown')
+        response = future.result()
+        if not response.success:
+            raise RuntimeError(f'{label} failed: {response.message}')
+        print(f'{label}: {response.message}', flush=True)
+
+    def verify_state(self, request_time_ns, enabled, timeout_sec=10.0):
+        deadline = time.monotonic() + timeout_sec
+        while rclpy.ok() and time.monotonic() < deadline:
+            rclpy.spin_once(self, timeout_sec=0.2)
+            msg = self.latest
+            if msg is None:
+                continue
+            stamp_ns = msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
+            if stamp_ns <= request_time_ns:
+                continue
+            by_name = {entry.name: entry for entry in msg.status}
+            required = [f'joint{i}' for i in range(1, 7)]
+            if len(by_name) != len(msg.status) or any(name not in by_name for name in required):
+                continue
+            if all(by_name[name].level != DiagnosticStatus.STALE and
+                   {kv.key: kv.value.lower() for kv in by_name[name].values}.get('enabled') == str(enabled).lower()
+                   for name in required):
+                print(f'All six joints confirmed {"enabled" if enabled else "disabled"} in fresh feedback.', flush=True)
+                return
+        raise RuntimeError(f'Could not confirm all six joints {"enabled" if enabled else "disabled"}; check /feedback/motor_status')
+
+    def start_arm(self):
+        # Enable only after fresh feedback confirms that the driver is connected.
+        deadline = time.monotonic() + 20.0
+        while rclpy.ok() and time.monotonic() < deadline:
+            rclpy.spin_once(self, timeout_sec=0.2)
+            msg = self.latest
+            if msg is None:
+                continue
+            stamp_ns = msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
+            age_ns = self.get_clock().now().nanoseconds - stamp_ns
+            by_name = {entry.name: entry for entry in msg.status}
+            if (0 <= age_ns < 2_000_000_000 and len(by_name) == len(msg.status)
+                    and all(f'joint{i}' in by_name and
+                            by_name[f'joint{i}'].level != DiagnosticStatus.STALE
+                            for i in range(1, 7))):
+                break
+        else:
+            raise RuntimeError('未收到六軸最新回饋，不會自動使能')
+        names = [name for name, ns in self.get_node_names_and_namespaces()
+                 if name == 'agx_arm_ctrl_single_node' and ns == '/']
+        if len(names) != 1:
+            raise RuntimeError('找不到唯一的根命名空間 Piper driver，拒絕使能')
+        self.call_state(self.gate, '關閉控制命令（啟動檢查）', False)
+        self.latest = None
+        request_time_ns = self.get_clock().now().nanoseconds
+        deadline = time.monotonic() + 15.0
+        while True:
+            try:
+                self.call_state(self.enable, '馬達使能', True)
+                break
+            except RuntimeError as exc:
+                # Retry only an explicit refusal before the driver has a joint stream.
+                # A timeout has an unknown outcome and must never be retried blindly.
+                if 'Agx_arm is not connected' not in str(exc) or time.monotonic() >= deadline:
+                    raise
+                rclpy.spin_once(self, timeout_sec=0.5)
+        self.verify_state(request_time_ns, True)
+        arm_names = [f'joint{i}' for i in range(1, 7)]
+        feedback = self.wait_joint_values('feedback', arm_names)
+        print('Synchronizing the simulated controller to current arm feedback; control gate is closed.', flush=True)
+        self.align_mock_controller(self.arm_trajectory, arm_names, feedback)
+        gripper_feedback = None
+        if self.has_gripper:
+            gripper_feedback = self.wait_joint_values('feedback', ['gripper'])
+            self.align_mock_controller(self.gripper_trajectory, ['gripper'], gripper_feedback)
+        # Refuse to open the gate if real feedback changed during synchronization,
+        # or if mock controller output still differs from the actual robot.
+        arm_now = self.wait_joint_values('feedback', arm_names)
+        gripper_now = self.wait_joint_values('feedback', ['gripper']) if self.has_gripper else []
+        command = self.wait_joint_values('command', arm_names + (['gripper'] if self.has_gripper else []))
+        if any(abs(a-b) > 0.01 for a, b in zip(feedback, arm_now)) or (self.has_gripper and abs(gripper_feedback[0]-gripper_now[0]) > 0.003):
+            raise RuntimeError('Physical joint state changed during synchronization; control gate remains closed')
+        if any(abs(a-b) > 0.01 for a, b in zip(arm_now, command[:6])) or (self.has_gripper and abs(gripper_now[0]-command[6]) > 0.003):
+            raise RuntimeError('Controller and physical feedback do not match; control gate remains closed')
+        self.call_state(self.gate, '開啟控制命令', True)
+
+    def stop_arm(self):
+        names = [name for name, ns in self.get_node_names_and_namespaces()
+                 if name == 'agx_arm_ctrl_single_node' and ns == '/']
+        if len(names) != 1:
+            raise RuntimeError('Expected exactly one root-namespace Piper driver; disable request not sent')
+        self.call_state(self.gate, 'Control commands disabled', False)
+        self.latest = None
+        request_time_ns = self.get_clock().now().nanoseconds
+        self.call_state(self.enable, 'Arm disable request', False)
+        self.verify_state(request_time_ns, False)
+
+
+def main():
+    if not sys.stdin.isatty():
+        print('此程序需要互動式終端機，未啟動 bringup。', file=sys.stderr)
+        return 2
+    launch_args = sys.argv[1:]
+    if any(a.startswith('mock:=') and a != 'mock:=false' for a in launch_args):
+        print('此互動入口只供實機使用；模擬請使用 ros2 launch。', file=sys.stderr)
+        return 2
+    if any(a.startswith('namespace:=') and a != 'namespace:=' for a in launch_args):
+        print('此互動入口只支援無 namespace 的單一手臂。', file=sys.stderr)
+        return 2
+    # The automatic gate can reopen control during an action; keep it disabled.
+    if any(a.startswith('auto_control_gate:=') and a != 'auto_control_gate:=false' for a in launch_args):
+        print('此入口不支援 auto_control_gate:=true。', file=sys.stderr)
+        return 2
+    if not any(a.startswith('mock:=') for a in launch_args):
+        launch_args.append('mock:=false')
+    launch_args.append('auto_control_gate:=false')
+    rclpy.init(args=[])
+    node = StopSupervisor(has_gripper='effector_type:=none' not in launch_args)
+    child = None
+    def interrupt(_signum, _frame):
+        print('\nEnter q and press Enter to start shutdown; Ctrl+C does not disable the arm.', flush=True)
+    def terminate(signum, _frame):
+        raise SystemExit(128 + signum)
+    previous = signal.signal(signal.SIGINT, interrupt)
+    previous_term = signal.signal(signal.SIGTERM, terminate)
+    previous_hup = signal.signal(signal.SIGHUP, terminate)
+    try:
+        rclpy.spin_once(node, timeout_sec=1.0)
+        if any(name == 'agx_arm_ctrl_single_node' and ns == '/'
+               for name, ns in node.get_node_names_and_namespaces()):
+            print('已偵測到現有的 Piper driver；未啟動重複 bringup，請先檢查並結束既有程序。', file=sys.stderr, flush=True)
+            return 1
+        child = subprocess.Popen(['ros2', 'launch', 'piper_bringup', 'bringup.launch.py', *launch_args],
+                                 stdin=subprocess.DEVNULL, start_new_session=True)
+        print('\nBringup 啟動中，將確認回饋後使能馬達並開啟控制。', flush=True)
+        try:
+            node.start_arm()
+            print('啟動完成。需要結束時輸入 q 並按 Enter。', flush=True)
+        except Exception as exc:
+            print(f'啟動流程未完成：{exc}。馬達與控制狀態可能已改變；bringup 保持運作，請檢查狀態或輸入 q 結束。', file=sys.stderr, flush=True)
+        while child.poll() is None:
+            readable, _, _ = select.select([sys.stdin], [], [], 0.5)
+            if not readable:
+                continue
+            line = sys.stdin.readline()
+            if not line:
+                print('Terminal input closed; stopping bringup without confirming motor disable.', file=sys.stderr)
+                return 1
+            command = line.strip().lower()
+            if command != 'q':
+                print('Enter q and press Enter to start shutdown.', flush=True)
+                continue
+            print('\nWARNING: Disabling the arm may cause it to fall. Stop motion, remove the payload, and support the arm.', flush=True)
+            print('Press any key to start a 3-second countdown. Position and support the arm before disable.', flush=True)
+            previous_tty = termios.tcgetattr(sys.stdin.fileno())
+            cancelled = False
+            key = ''
+            try:
+                tty.setcbreak(sys.stdin.fileno())
+                key = sys.stdin.read(1)
+                if key == '\x03':
+                    cancelled = True
+            except KeyboardInterrupt:
+                cancelled = True
+            finally:
+                termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, previous_tty)
+            if cancelled or not key:
+                print('Shutdown cancelled.', flush=True)
+                continue
+            for remaining in (3, 2, 1):
+                print(f'Shutdown in {remaining}...', flush=True)
+                time.sleep(1)
+            try:
+                node.stop_arm()
+            except Exception as exc:
+                print(f'Shutdown incomplete: {exc}. Driver and camera remain running; resolve the issue and enter q to retry.', file=sys.stderr, flush=True)
+                continue
+            print('Stopping bringup and the camera it started...', flush=True)
+            os.killpg(child.pid, signal.SIGINT)
+            try:
+                child.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                print('Bringup has not stopped; check the logs and processes.', file=sys.stderr)
+                return 1
+            print('Bringup stopped; external power remains on.', flush=True)
+            return 0
+        print(f'bringup 意外結束（{child.returncode}）；未確認手臂失能，請檢查現場。', file=sys.stderr)
+        return 1
+    finally:
+        # Terminal loss or termination must not leave our detached launch running.
+        # This only stops software: it does not request or verify motor disable.
+        if child is not None and child.poll() is None:
+            try:
+                os.killpg(child.pid, signal.SIGINT)
+                child.wait(timeout=20)
+            except ProcessLookupError:
+                pass
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(child.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+        signal.signal(signal.SIGINT, previous)
+        signal.signal(signal.SIGTERM, previous_term)
+        signal.signal(signal.SIGHUP, previous_hup)
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == '__main__':
+    sys.exit(main())
