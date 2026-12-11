@@ -20,6 +20,8 @@ def validate_settings(s):
             raise ValueError(f'{key} must be in (0, 1]')
     if not np.isfinite(s['tcp_offset']) or not 0 <= s['tcp_offset'] <= .5:
         raise ValueError('tcp_offset must be in [0, 0.5] m')
+    if s['anygrasp_backend'] not in {'docker', 'conda'}:
+        raise ValueError("anygrasp_backend must be 'docker' or 'conda'")
     if s['release_mode'] not in {'auto', 'button'}:
         raise ValueError("release_mode must be 'auto' or 'button'")
     for key in ('handover_standoff', 'handover_ik_timeout', 'touch_distance', 'touch_hold_seconds'):

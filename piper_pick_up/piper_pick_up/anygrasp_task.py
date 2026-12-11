@@ -166,6 +166,7 @@ def run_anygrasp(app):
     from ament_index_python.packages import get_package_share_directory
     from .camera_capture import capture_cloud
     from .docker_client import DockerClient
+    from .conda_client import CondaClient
     from .live_input import image_mask_to_point_mask, prepare_cloud, ranked_candidates
     from .target_selection import OperatorGUI
     import time
@@ -173,7 +174,8 @@ def run_anygrasp(app):
     stage = "Docker/model preflight"
     operator_gui = None
     try:
-        client = DockerClient(app.settings, Path(get_package_share_directory('piper_pick_up'))
+        Client = CondaClient if app.settings['anygrasp_backend'] == 'conda' else DockerClient
+        client = Client(app.settings, Path(get_package_share_directory('piper_pick_up'))
                               / 'scripts/anygrasp_worker.py')
         client.preflight()
         print('The arm will remain where it is. Planning starts from the joint position recorded when this program launched.')
