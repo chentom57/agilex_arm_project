@@ -174,10 +174,16 @@ def run_anygrasp(app):
     stage = "Docker/model preflight"
     operator_gui = None
     try:
-        Client = CondaClient if app.settings['anygrasp_backend'] == 'conda' else DockerClient
-        client = Client(app.settings, Path(get_package_share_directory('piper_pick_up'))
-                              / 'scripts/anygrasp_worker.py')
-        client.preflight()
+        backend = app.settings['anygrasp_backend']
+        if backend == 'depth':
+            client = None
+            print('Depth-camera grasp mode: no AnyGrasp. Top-down grasp of the selected object '
+                  '(small objects standing on the table).', flush=True)
+        else:
+            Client = CondaClient if backend == 'conda' else DockerClient
+            client = Client(app.settings, Path(get_package_share_directory('piper_pick_up'))
+                            / 'scripts/anygrasp_worker.py')
+            client.preflight()
         print('The arm will remain where it is. Planning starts from the joint position recorded when this program launched.')
         time.sleep(.5)
         stage = "Manual target selection"
@@ -202,8 +208,15 @@ def run_anygrasp(app):
             target_mask=point_mask, voxel_size=app.settings['voxel_size'], max_points=app.settings['max_points'],
             max_depth=app.settings['max_camera_depth'], min_roi_points=app.settings['min_roi_points'])
         print(f'Sending {len(points)} scene points; {int(mask.sum())} points are inside the selected image region.', flush=True)
-        stage = "AnyGrasp Docker inference"
-        candidates = client.infer(points, mask, DISPLAY_FRAME, stamp, base_from_camera, app.max_opening)
+        if client is None:
+            from .depth_grasp import depth_candidates
+            stage = "Depth-camera grasp"
+            candidates, info = depth_candidates(points, mask, base_from_camera, app.max_opening,
+                                                app.settings['gripper_height'])
+            print(f'Depth grasp: {info}; {len(candidates)} candidate poses.', flush=True)
+        else:
+            stage = "AnyGrasp inference"
+            candidates = client.infer(points, mask, DISPLAY_FRAME, stamp, base_from_camera, app.max_opening)
         stage = "Candidate RViz preview"
         app.verify_snapshot()
         app.publish_candidate_preview(candidates, base_from_camera)
