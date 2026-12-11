@@ -6,7 +6,7 @@ from collections import deque
 
 import numpy as np
 from sensor_msgs.msg import Image
-from geometry_msgs.msg import PointStamped
+from geometry_msgs.msg import PointStamped, PoseArray
 from rclpy.qos import qos_profile_sensor_data
 
 from .camera_capture import decode_color_image
@@ -29,6 +29,8 @@ class OperatorGUI:
         self.hand_image_time = 0.0
         self.hand_point_time = 0.0
         self.hand_history = deque(maxlen=100)
+        self.hand_points = None
+        self.hand_points_time = 0.0
         self.current_image = None
         self.lock = threading.Lock()
         self.corners = []
@@ -45,6 +47,8 @@ class OperatorGUI:
             Image, '/hand_landmarker/image', self._hand_image_callback, 1)
         self.hand_point_sub = app.node.create_subscription(
             PointStamped, '/hand_landmarker/palm', self._hand_point_callback, 1)
+        self.hand_points_sub = app.node.create_subscription(
+            PoseArray, '/hand_landmarker/points', self._hand_points_callback, 1)
         cv2.namedWindow(self.window, cv2.WINDOW_AUTOSIZE)
         cv2.setMouseCallback(self.window, self._mouse_callback)
 
@@ -64,6 +68,27 @@ class OperatorGUI:
             stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
             self.hand_history.append((self.hand_point_time, stamp, msg.header.frame_id,
                                       (msg.point.x, msg.point.y, msg.point.z)))
+
+    def _hand_points_callback(self, msg):
+        with self.lock:
+            self.hand_points = msg
+            self.hand_points_time = time.monotonic()
+
+    def touch_count(self):
+        """Hand landmarks within touch_distance of tcp_link (= the held object); None if unknown."""
+        from rclpy.time import Time
+        with self.lock:
+            msg, received = self.hand_points, self.hand_points_time
+        if msg is None or time.monotonic() - received > 0.5 or msg.header.frame_id != self.app.base_frame:
+            return None
+        try:
+            t = self.app.tf_buffer.lookup_transform(self.app.base_frame, self.app.tool_link, Time()).transform.translation
+        except Exception:  # noqa: BLE001
+            return None
+        if not msg.poses:
+            return 0
+        pts = np.array([[p.position.x, p.position.y, p.position.z] for p in msg.poses])
+        return int(np.sum(np.linalg.norm(pts - [t.x, t.y, t.z], axis=1) < self.app.settings['touch_distance']))
 
     def _mouse_callback(self, event, x, y, flags, userdata):
         self.cursor[:] = [x, y]
@@ -381,12 +406,33 @@ class OperatorGUI:
         return True, 'Hand is fresh and close to captured point'
 
     def confirm_release(self):
-        """Wait for a GUI command before opening the gripper at the start pose."""
+        """Hold until released. release_mode 'auto': open when hand points touch the object
+        (touch_points within touch_distance of tcp_link for touch_hold_seconds); the buttons
+        always work. release_mode 'button': buttons only."""
         self.mode = 'buttons'
         self.action = None
         choices = (('OPEN GRIPPER / RELEASE', 'release'), ('ABORT / KEEP CLOSED', 'abort'))
+        s = self.app.settings
+        auto = s['release_mode'] == 'auto'
+        touch_since, last_print = None, 0.0
         while self.action is None:
-            event = self._pump('AT DELIVERY | RELEASE or ABORT', choices)
+            prompt = 'AT DELIVERY | RELEASE or ABORT'
+            if auto:
+                n = self.touch_count()
+                now = time.monotonic()
+                touching = n is not None and n >= s['touch_points']
+                touch_since = (touch_since or now) if touching else None
+                held = 0.0 if touch_since is None else now - touch_since
+                prompt = (f"AUTO RELEASE | hand points on object: {'?' if n is None else n}"
+                          f" | held {held:.1f}/{s['touch_hold_seconds']:.1f} s | or press a button")
+                if now - last_print > 3.0:
+                    last_print = now
+                    print(f"Holding: hand points on the object {'unknown' if n is None else n}", flush=True)
+                if touching and held >= s['touch_hold_seconds']:
+                    print(f'A hand is holding the object ({n} hand points for {held:.1f} s): releasing.', flush=True)
+                    self.action = 'release'
+                    break
+            event = self._pump(prompt, choices)
             if event == 'cancel':
                 return False
             if event in (ord('o'), ord('O')):

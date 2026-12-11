@@ -150,6 +150,9 @@ class PickUp:
             "handover_min_z": 0.08, "handover_max_z": 0.45,
             "handover_stable_seconds": 0.6, "handover_stable_radius": 0.025,
             "handover_max_shift": 0.02, "handover_max_sample_age": 0.5,
+            "handover_standoff": 0.10, "handover_ik_timeout": 0.1, "handover_max_plans": 4,
+            "release_mode": "auto", "touch_distance": 0.06, "touch_points": 3,
+            "touch_hold_seconds": 1.0,
         }
         for name, default in defaults.items():
             self.node.declare_parameter(name, default)
@@ -388,9 +391,11 @@ class PickUp:
         return pre_plan, approach_plan, return_plan
 
     def plan_hand_handover(self, hand):
-        """Make one plan above the palm using the current TCP orientation."""
+        """Try several handover poses near the palm: IK check first, then a full plan."""
         from scipy.spatial.transform import Rotation
-        from geometry_msgs.msg import Quaternion
+        from geometry_msgs.msg import Pose
+        from moveit.core.robot_state import RobotState
+        from .handover_targets import handover_candidates
         self.verify_snapshot()
         self.verify_obstacles()
         if hand.header.frame_id != self.base_frame:
@@ -407,30 +412,36 @@ class PickUp:
             raise RuntimeError('Current robot state unavailable')
         matrix = (np.linalg.inv(np.asarray(state.get_global_link_transform(self.base_frame)))
                   @ np.asarray(state.get_global_link_transform(self.tool_link)))
-        initial = Rotation.from_matrix(matrix[:3, :3])
-        # Offset is measured from the palm to TCP; it does not include gripper or object size.
-        # Target directly above the palm, with no lateral offset.
-        offsets = [(0., 0., offset)]
-        rotations = [(0., 0., 0.)]
-        print(f'Captured palm ({self.base_frame}, m): {tuple(round(float(v), 4) for v in palm)}', flush=True)
-        for delta in offsets:
-            xyz = palm + np.asarray(delta)
-            for angles in rotations:
-                q = (initial * Rotation.from_euler('xyz', angles, degrees=True)).as_quat()
-                print(f'Handover candidate TCP={tuple(round(float(v), 4) for v in xyz)} m; '
-                      f'orientation offset xyz={angles} deg', flush=True)
-                pose = PoseStamped()
-                pose.header.frame_id = self.base_frame
-                pose.header.stamp = self.node.get_clock().now().to_msg()
-                pose.pose.position.x, pose.pose.position.y, pose.pose.position.z = map(float, xyz)
-                pose.pose.orientation = Quaternion(x=float(q[0]), y=float(q[1]), z=float(q[2]), w=float(q[3]))
-                self.planning.set_start_state(robot_state=state)
-                self.planning.set_goal_state(pose_stamped_msg=pose, pose_link=self.tool_link)
-                plan = self.planning.plan()
-                if plan and len(plan.trajectory) > 0:
-                    self.publish_target_and_paths(plan, None)
-                    print('Handover candidate planned successfully.', flush=True)
-                    return plan
+        candidates = handover_candidates(palm, matrix[:3, 3], Rotation.from_matrix(matrix[:3, :3]),
+                                         self.settings)
+        print(f'Captured palm ({self.base_frame}, m): {tuple(round(float(v), 4) for v in palm)}; '
+              f'{len(candidates)} handover candidates', flush=True)
+        planned = 0
+        for label, xyz, rot in candidates:
+            q = rot.as_quat()
+            goal = Pose()
+            goal.position.x, goal.position.y, goal.position.z = map(float, xyz)
+            goal.orientation.x, goal.orientation.y, goal.orientation.z, goal.orientation.w = map(float, q)
+            target = RobotState(self.robot.get_robot_model())
+            target.joint_positions = state.joint_positions
+            target.update()
+            if not target.set_from_ik(self.group, goal, self.tool_link,
+                                      float(self.settings['handover_ik_timeout'])):
+                print(f'  {label}: no IK solution', flush=True)
+                continue
+            target.update()
+            self.planning.set_start_state(robot_state=state)
+            self.planning.set_goal_state(robot_state=target)
+            plan = self.planning.plan()
+            planned += 1
+            if plan and len(plan.trajectory) > 0:
+                self.publish_target_and_paths(plan, None)
+                print(f'Handover planned: {label}, TCP {tuple(round(float(v), 3) for v in xyz)} m',
+                      flush=True)
+                return plan
+            print(f'  {label}: IK found but no collision-free path', flush=True)
+            if planned >= int(self.settings['handover_max_plans']):
+                break
         print('Handover planning failed; waiting for a new hand position.', flush=True)
         return None
 
