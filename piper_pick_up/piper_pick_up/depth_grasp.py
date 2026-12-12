@@ -25,14 +25,15 @@ FINGER_CLEARANCE = 0.025        # tcp_link stays this high above the table (fing
 WIDTH_MARGIN = 0.008            # gripper opening must exceed the object width by this (m)
 
 
-def fit_table(base_pts):
-    """Robust plane z = a*x + b*y + c; returns (a, b, c, inliers) or None."""
-    r = np.hypot(base_pts[:, 0], base_pts[:, 1])
-    q = base_pts[(r > TABLE_RING[0]) & (r < TABLE_RING[1])
-                 & (base_pts[:, 2] > TABLE_BAND[0]) & (base_pts[:, 2] < TABLE_BAND[1])]
-    if len(q) < 300:
+LOCAL_RING = (0.04, 0.20)       # local table points: this far (horizontally) from the selected object (m)
+LOCAL_BAND = 0.60               # ... and within this height of the object (m)
+
+
+def _plane_from(q, z_lo, z_hi, min_points, min_inliers):
+    """Histogram mode, then iterated least squares; (a, b, c, inliers) or None."""
+    if len(q) < min_points:
         return None
-    hist, edges = np.histogram(q[:, 2], bins=np.arange(TABLE_BAND[0], TABLE_BAND[1] + 1e-9, 0.004))
+    hist, edges = np.histogram(q[:, 2], bins=np.arange(z_lo, z_hi + 1e-9, 0.004))
     k = int(np.argmax(hist))
     a = b = 0.0
     c = 0.5 * (edges[k] + edges[k + 1])
@@ -40,7 +41,7 @@ def fit_table(base_pts):
     for tol in (0.03, 0.015, 0.008, 0.005):
         res = q[:, 2] - (a * q[:, 0] + b * q[:, 1] + c)
         inl = q[np.abs(res) < tol]
-        if len(inl) < 200:
+        if len(inl) < min_inliers:
             return None
         A = np.c_[inl[:, 0], inl[:, 1], np.ones(len(inl))]
         a, b, c = np.linalg.lstsq(A, inl[:, 2], rcond=None)[0]
@@ -50,9 +51,38 @@ def fit_table(base_pts):
     return float(a), float(b), float(c), len(inl)
 
 
+def fit_table_local(base_pts, mask):
+    """Table right around the selected object (works on cluttered desks, any table height)."""
+    sel = base_pts[mask]
+    if len(sel) == 0:
+        return None
+    centre = np.median(sel[:, :2], axis=0)
+    top = float(np.percentile(sel[:, 2], 90))
+    d = np.linalg.norm(base_pts[:, :2] - centre, axis=1)
+    q = base_pts[~mask & (d > LOCAL_RING[0]) & (d < LOCAL_RING[1])
+                 & (base_pts[:, 2] < top) & (base_pts[:, 2] > top - LOCAL_BAND)]
+    return _plane_from(q, top - LOCAL_BAND, top, 150, 100)
+
+
+def fit_table(base_pts, mask=None):
+    """Robust plane z = a*x + b*y + c; returns (a, b, c, inliers, how) or None.
+
+    First around the selected object (if a mask is given), then in a ring around the robot base.
+    """
+    if mask is not None:
+        plane = fit_table_local(base_pts, np.asarray(mask, dtype=bool))
+        if plane is not None:
+            return (*plane, 'around the object')
+    r = np.hypot(base_pts[:, 0], base_pts[:, 1])
+    q = base_pts[(r > TABLE_RING[0]) & (r < TABLE_RING[1])
+                 & (base_pts[:, 2] > TABLE_BAND[0]) & (base_pts[:, 2] < TABLE_BAND[1])]
+    plane = _plane_from(q, TABLE_BAND[0], TABLE_BAND[1], 300, 200)
+    return None if plane is None else (*plane, 'around the robot base')
+
+
 def measure_object(base_pts, mask, plane):
     """Object standing on the table inside the selection: dict or raises ValueError."""
-    a, b, c, _ = plane
+    a, b, c = plane[:3]
     sel = base_pts[mask]
     h = sel[:, 2] - (a * sel[:, 0] + b * sel[:, 1] + c)
     obj = sel[(h > OBJ_MIN_HEIGHT) & (h < OBJ_MAX_HEIGHT)]
@@ -89,11 +119,16 @@ def depth_candidates(points, mask, base_from_camera, max_opening, gripper_height
     T = np.asarray(base_from_camera, dtype=float)
     pts = np.asarray(points, dtype=float)
     base = pts @ T[:3, :3].T + T[:3, 3]
-    plane = fit_table(base)
+    m = np.asarray(mask, dtype=bool)
+    plane = fit_table(base, m)
     if plane is None:
-        raise ValueError('Could not find the table in the point cloud (is the table 10-60 cm around '
-                         'the robot visible, and is the camera calibration TF correct?)')
-    o = measure_object(base, np.asarray(mask, dtype=bool), plane)
+        sel = base[m]
+        where = (f'selection centre x {np.median(sel[:, 0]):.3f} y {np.median(sel[:, 1]):.3f} '
+                 f'z {np.median(sel[:, 2]):+.3f} m' if len(sel) else 'empty selection')
+        raise ValueError('Could not find the table: need a flat, visible table surface 4-20 cm around '
+                         f'the selected object ({where}). Draw the box around the object only, and '
+                         'make sure the table next to it is visible to the camera.')
+    o = measure_object(base, m, plane)
     need = o['width'] + WIDTH_MARGIN
     if need > max_opening:
         raise ValueError(f"Object is {o['width'] * 1000:.0f} mm wide; the gripper opens "
@@ -124,6 +159,6 @@ def depth_candidates(points, mask, base_from_camera, max_opening, gripper_height
                 R_cb @ R_base, R_cb @ (tcp - T[:3, 3])))
     info = (f"object at x {tcp[0]:.3f} y {tcp[1]:.3f} m, {o['height'] * 100:.1f} cm tall, "
             f"{o['width'] * 1000:.0f} x {o['length'] * 1000:.0f} mm, table z {o['table']:+.3f} m "
-            f"(tilt {math.degrees(math.atan(math.hypot(plane[0], plane[1]))):.1f} deg), "
+            f"(found {plane[4]}, tilt {math.degrees(math.atan(math.hypot(plane[0], plane[1]))):.1f} deg), "
             f"grasp tcp z {z:+.3f} m")
     return candidates, info
