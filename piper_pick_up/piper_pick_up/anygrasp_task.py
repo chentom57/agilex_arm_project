@@ -150,6 +150,19 @@ def execute_task(app, outbound, approach, returning, operator_gui):
             if not operator_gui.run_interruptible(release):
                 return False
             print('Handover target reached; gripper opened.')
+            stage[0] = 'Return after release'
+            import time
+            time.sleep(1.5)                     # give the person time to take the object away
+            app.planning.set_start_state_to_current_state()
+            app.planning.set_goal_state(robot_state=app.start_state)
+            back = app.planning.plan()
+            if not back or len(back.trajectory) == 0:
+                print('Return planning failed; the arm stays at the handover position.', flush=True)
+                return False
+            if not operator_gui.run_interruptible(
+                    lambda stop: not stop.is_set() and app.execute_plan(back, 'Return after release')):
+                return False
+            print('Arm returned to the start position. Handover complete.', flush=True)
         return True
     except (OSError, RuntimeError, TimeoutError, ValueError, TransformException) as exc:
         print(f'{stage[0]} failed: {exc}. Stopping subsequent steps.')
