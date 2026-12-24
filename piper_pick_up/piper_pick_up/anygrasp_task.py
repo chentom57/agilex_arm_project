@@ -90,7 +90,8 @@ def plan_ranked_poses(app, ranked, base_from_camera, score_ranks=None):
     print(f'Planning summary: 0/{len(ranked)} candidate poses planned successfully ('
           + ', '.join(f'{n} x {why}' for why, n in counts.items())
           + '). No grasp trajectory was executed. If most are "no IK", the object is out of reach; '
-          'if most "hit an obstacle", move the things next to it.', flush=True)
+          'if most "hit the table or an obstacle", check the "Found a contact between" lines above, '
+          'move the things next to the object, or test with -p scene_obstacles:=false.', flush=True)
     return None, None, None
 
 
@@ -240,8 +241,8 @@ def run_anygrasp(app):
         backend = app.settings['anygrasp_backend']
         if backend == 'depth':
             client = None
-            print('Depth-camera grasp mode: no AnyGrasp. Top-down grasp of the selected object '
-                  '(small objects standing on the table).', flush=True)
+            print('Depth-camera grasp mode: no AnyGrasp. Grasps of the selected object from the '
+                  'depth point cloud (top-down, tilted and side grasps).', flush=True)
         else:
             Client = CondaClient if backend == 'conda' else DockerClient
             client = Client(app.settings, Path(get_package_share_directory('piper_pick_up'))

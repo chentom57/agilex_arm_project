@@ -3,6 +3,7 @@
 
 import time
 import math
+import re
 import threading
 from types import SimpleNamespace
 from pathlib import Path
@@ -160,6 +161,7 @@ class PickUp:
             "scene_obstacles": True, "obstacle_voxel": 0.02, "obstacle_padding": 0.01,
             "grasp_ik_timeout": 0.05, "grasp_max_plans": 8, "lift_distance": 0.08,
             "grasp_retries": 2, "grasp_min_width": 0.004, "retry_confirm": True,
+            "ik_attempts": 12, "ik_seed_spread": 1.2,
         }
         for name, default in defaults.items():
             self.node.declare_parameter(name, default)
@@ -438,11 +440,11 @@ class PickUp:
             self.set_scene_obstacles(self.obstacle_boxes[keep])
 
     # ------------------------------------------------------------------ planning helpers
-    def state_colliding(self, state):
+    def state_colliding(self, state, verbose=False):
         """True if the state hits the robot itself, the table or an obstacle."""
         try:
             with self.scene_monitor.read_only() as scene:
-                return bool(scene.is_state_colliding(state, self.group, False))
+                return bool(scene.is_state_colliding(state, self.group, bool(verbose)))
         except (TypeError, AttributeError, RuntimeError) as exc:
             if not getattr(self, '_collision_check_warned', False):
                 print(f'Collision pre-check unavailable ({exc}); relying on the planner.', flush=True)
@@ -462,6 +464,70 @@ class PickUp:
             return None
         state.update()
         return state
+
+    def arm_joint_names(self, state):
+        """Names of the planning group's joints (falls back to joint1..joint6)."""
+        if getattr(self, '_arm_joints', None) is None:
+            names = []
+            try:
+                group = self.robot.get_robot_model().get_joint_model_group(self.group)
+                names = list(group.active_joint_model_names)
+            except Exception:
+                names = []
+            if not names:
+                names = [n for n in state.joint_positions if re.fullmatch(r'joint[1-6]', n)]
+            self._arm_joints = names
+        return self._arm_joints
+
+    def free_ik(self, seed, xyz, orientation):
+        """Collision-aware IK: (state, '') or (None, reason).
+
+        The IK solver returns one arm configuration for a gripper pose; that one may hit the
+        table, an obstacle or the robot itself while another configuration of the same gripper
+        pose is free. So the seed is tried first, then ik_attempts nearby random seeds, and the
+        collision-free solution closest to the seed is kept. reason is 'no IK' when no attempt
+        found any solution, 'collision' when every solution collided.
+        """
+        rng = getattr(self, '_ik_rng', None)
+        if rng is None:
+            rng = self._ik_rng = np.random.default_rng(0)
+        joints = self.arm_joint_names(seed)
+        start = {n: float(seed.joint_positions[n]) for n in joints if n in seed.joint_positions}
+        spread = float(self.settings['ik_seed_spread'])
+        found_any = False
+        colliding = None
+        best, best_dist = None, None
+        for attempt in range(1 + max(0, int(self.settings['ik_attempts']))):
+            if attempt == 0:
+                trial = seed
+            else:
+                from moveit.core.robot_state import RobotState
+                trial = RobotState(self.robot.get_robot_model())
+                positions = dict(seed.joint_positions)
+                for n, v in start.items():
+                    positions[n] = v + float(rng.uniform(-spread, spread))
+                trial.joint_positions = positions
+                trial.update()
+            state = self.ik_state(trial, xyz, orientation)
+            if state is None:
+                continue
+            found_any = True
+            if self.state_colliding(state):
+                colliding = state
+                continue
+            dist = sum(abs(float(state.joint_positions[n]) - v) for n, v in start.items())
+            if best is None or dist < best_dist:
+                best, best_dist = state, dist
+            if attempt == 0 or best_dist < 0.5:
+                break                                  # the seed's own answer, or one very close to it
+        if best is not None:
+            return best, ''
+        if colliding is not None and not getattr(self, '_contacts_reported', False):
+            self._contacts_reported = True
+            print('Collision details for the first rejected grasp (MoveIt lists the touching parts '
+                  'as "Found a contact between ..." in the log):', flush=True)
+            self.state_colliding(colliding, verbose=True)
+        return None, ('collision' if found_any else 'no IK')
 
     def tool_matrix(self, state):
         return (np.linalg.inv(np.asarray(state.get_global_link_transform(self.base_frame)))
@@ -514,20 +580,16 @@ class PickUp:
         self.last_failure = ''
         if self.start_state is None:
             return None, None, None
-        grasp = self.ik_state(self.start_state, xyz, target_orientation)
+        grasp, why = self.free_ik(self.start_state, xyz, target_orientation)
         if grasp is None:
-            self.last_failure = 'unreachable (no IK)'
-            return None, None, None
-        if self.state_colliding(grasp):
-            self.last_failure = 'gripper would hit the table or an obstacle at the grasp'
+            self.last_failure = ('unreachable (no IK)' if why == 'no IK' else
+                                 'every arm configuration hits the table or an obstacle at the grasp')
             return None, None, None
         pre_xyz = np.asarray(xyz) - self.settings["pregrasp_distance"] * np.asarray(approach_axis)
-        pre = self.ik_state(grasp, pre_xyz, target_orientation)
+        pre, why = self.free_ik(grasp, pre_xyz, target_orientation)
         if pre is None:
-            self.last_failure = 'pregrasp unreachable (no IK)'
-            return None, None, None
-        if self.state_colliding(pre):
-            self.last_failure = 'gripper would hit an obstacle at the pregrasp'
+            self.last_failure = ('pregrasp unreachable (no IK)' if why == 'no IK' else
+                                 'every arm configuration hits an obstacle at the pregrasp')
             return None, None, None
         self.last_failure = 'planned'          # from here on the slow planner runs
         self.planning.set_start_state(robot_state=self.start_state)
