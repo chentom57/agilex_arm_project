@@ -163,6 +163,7 @@ class PickUp:
             "grasp_retries": 2, "grasp_min_width": 0.004, "retry_confirm": True,
             "ik_attempts": 12, "ik_seed_spread": 1.2, "object_clearance": 0.06,
             "table_height_correction": True, "table_z": float("nan"), "max_table_correction": 0.08,
+            "grasp_shape": "auto",
         }
         for name, default in defaults.items():
             self.node.declare_parameter(name, default)
@@ -865,15 +866,30 @@ class PickUp:
 
 
     def capture_start_state(self):
-        """Record the live joint state at startup as the task's start and return state."""
-        self.planning.set_start_state_to_current_state()
-        try:
-            self.start_state = self.planning.get_start_state()
-        except RuntimeError as exc:
-            print(f"Could not record the arm's startup position: {exc}.")
+        """Record the live joint state at startup as the task's start and return state.
+
+        MoveIt can need a few seconds after launch to receive the first joint states, so retry.
+        """
+        error = None
+        for attempt in range(8):
+            if attempt:
+                print("Waiting for the arm's joint states...", flush=True)
+                time.sleep(1.0)
+            error = None
+            try:
+                self.planning.set_start_state_to_current_state()
+                self.start_state = self.planning.get_start_state()
+            except RuntimeError as exc:
+                error, self.start_state = exc, None
+            if self.start_state is not None:
+                break
+        if error is not None:
+            print(f"Could not record the arm's startup position: {error}. Is bringup running "
+                  "(ros2 topic hz /joint_states)?")
             return False
         if self.start_state is None:
-            print("Could not record the arm's startup position from MoveIt.")
+            print("Could not record the arm's startup position from MoveIt. Is bringup running "
+                  "(ros2 topic hz /joint_states)?")
             return False
         print("Recorded the arm's current joint position as the task start and return target.")
         return True

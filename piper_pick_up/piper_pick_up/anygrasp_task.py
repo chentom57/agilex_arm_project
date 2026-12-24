@@ -81,7 +81,9 @@ def plan_ranked_poses(app, ranked, base_from_camera, score_ranks=None):
         }
         if quick:
             print('Rejected quickly: ' + ', '.join(f'{n} x {why}' for why, n in quick.items()), flush=True)
-        print(f'Selected candidate pose {index}: score={candidate.score:.4f}; '
+        labels = getattr(app, 'grasp_labels', None) or []
+        kind = f' ({labels[index]})' if 0 <= index < len(labels) else ''
+        print(f'Selected candidate pose {index}{kind}: score={candidate.score:.4f}; '
               'pregrasp, Cartesian approach and return planning succeeded.')
         return outbound, approach, returning
     counts = {}
@@ -330,10 +332,13 @@ def run_anygrasp(app):
             if client is None:
                 stage = "Depth-camera grasp"
                 candidates, info = depth_candidates(points, mask, base_from_camera, app.max_opening,
-                                                    app.settings['gripper_height'], details=details)
+                                                    app.settings['gripper_height'], details=details,
+                                                    shape_hint=app.settings.get('grasp_shape', 'auto'))
+                app.grasp_labels = details.get('labels')
                 print(f'Depth grasp: {info}; {len(candidates)} candidate poses.', flush=True)
             else:
                 stage = "AnyGrasp inference"
+                app.grasp_labels = None
                 candidates = client.infer(points, mask, DISPLAY_FRAME, stamp, base_from_camera, app.max_opening)
                 try:                                   # measure table/object only for the obstacle map
                     depth_candidates(points, mask, base_from_camera, app.max_opening,
