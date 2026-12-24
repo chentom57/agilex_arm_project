@@ -157,6 +157,9 @@ class PickUp:
             "handover_standoff": 0.10, "handover_ik_timeout": 0.1, "handover_max_plans": 4,
             "release_mode": "auto", "touch_distance": 0.06, "touch_points": 3,
             "touch_hold_seconds": 1.0, "hidden_hand_seconds": 1.5,
+            "scene_obstacles": True, "obstacle_voxel": 0.02, "obstacle_padding": 0.01,
+            "grasp_ik_timeout": 0.05, "grasp_max_plans": 8, "lift_distance": 0.08,
+            "grasp_retries": 2, "grasp_min_width": 0.004, "retry_confirm": True,
         }
         for name, default in defaults.items():
             self.node.declare_parameter(name, default)
@@ -181,6 +184,9 @@ class PickUp:
         self.candidate_markers = []
         self.snapshot_base_from_camera = None
         self.start_state = None
+        self.last_failure = ''
+        self.obstacle_boxes = None
+        self.failed_grasps = []
 
         urdf_mappings = {'arm_type': 'piper_h', 'effector_type': 'agx_gripper',
                          'revo2_type': 'left', 'tcp_offset_xyz': '0.0 0.0 0.10425',
@@ -334,33 +340,147 @@ class PickUp:
             self.base_frame, DISPLAY_FRAME, Time(), timeout=Duration(seconds=3.0))
         verify_fixed_camera(self.snapshot_base_from_camera, matrix_from_transform(latest.transform))
 
-    def plan_pick_and_return(self, xyz, *, target_orientation, approach_axis):
-        """Plan to pregrasp, Cartesian approach, then return before execution."""
-        self.verify_obstacles()
-        if self.start_state is None:
-            return None, None, None
-        pose = PoseStamped()
-        pose.header.frame_id = self.base_frame
-        pose.header.stamp = self.node.get_clock().now().to_msg()
-        pose.pose.orientation = target_orientation
-        pre_xyz = np.asarray(xyz) - self.settings["pregrasp_distance"] * np.asarray(approach_axis)
-        pose.pose.position.x, pose.pose.position.y, pose.pose.position.z = map(float, pre_xyz)
-        self.planning.set_start_state(robot_state=self.start_state)
-        self.planning.set_goal_state(pose_stamped_msg=pose, pose_link=self.tool_link)
-        pre_plan = self.planning.plan()
-        if not pre_plan or len(pre_plan.trajectory) == 0:
-            print("Pregrasp planning failed.")
-            return None, None, None
-        pre_state = pre_plan.trajectory[len(pre_plan.trajectory) - 1]
+    # ------------------------------------------------------------------ obstacles from the camera
+    OBSTACLE_ID = 'pickup_scene_obstacles'
+
+    def robot_link_positions(self, state):
+        """Link origins (base frame) at the given state: (chain along the arm, other links)."""
+        base_inv = np.linalg.inv(np.asarray(state.get_global_link_transform(self.base_frame), dtype=float))
+
+        def where(name):
+            try:
+                return (base_inv @ np.asarray(state.get_global_link_transform(name), dtype=float))[:3, 3]
+            except Exception:                          # link not in this robot model
+                return None
+        chain = [p for p in (where(n) for n in ('base_link', 'link1', 'link2', 'link3', 'link4',
+                                                 'link5', 'link6', self.tool_link)) if p is not None]
+        extra = [p for p in (where(n) for n in ('link7', 'link8', 'gripper_base')) if p is not None]
+        return chain, extra
+
+    def _apply_world_object(self, obj):
+        """Apply a collision object to move_group (Cartesian service) and to the local MoveItPy scene."""
+        from moveit_msgs.srv import ApplyPlanningScene
+        node = Node('piper_pick_up_scene_apply')
+        client = node.create_client(ApplyPlanningScene, '/apply_planning_scene')
+        try:
+            if not client.wait_for_service(timeout_sec=3.0):
+                raise RuntimeError('MoveIt /apply_planning_scene service unavailable')
+            request = ApplyPlanningScene.Request()
+            request.scene.is_diff = True
+            request.scene.robot_state.is_diff = True
+            request.scene.world.collision_objects = [obj]
+            future = client.call_async(request)
+            rclpy.spin_until_future_complete(node, future, timeout_sec=5.0)
+            if not future.done() or future.exception() or not future.result().success:
+                raise RuntimeError('move_group did not accept the camera obstacles')
+        finally:
+            node.destroy_node()
+        with self.scene_monitor.read_write() as scene:
+            scene.apply_collision_object(obj)
+
+    def set_scene_obstacles(self, boxes):
+        """boxes: N x 6 (centre xyz, size xyz) in the base frame; empty or None removes them."""
+        from moveit_msgs.msg import CollisionObject
+        from shape_msgs.msg import SolidPrimitive
+        from geometry_msgs.msg import Pose
+        obj = CollisionObject()
+        obj.id = self.OBSTACLE_ID
+        obj.header.frame_id = self.base_frame
+        obj.pose.orientation.w = 1.0
+        if boxes is None or len(boxes) == 0:
+            if self.obstacle_boxes is None:
+                return
+            obj.operation = CollisionObject.REMOVE
+            self._apply_world_object(obj)
+            self.obstacle_boxes = None
+            return
+        obj.operation = CollisionObject.ADD
+        for b in np.asarray(boxes, dtype=float):
+            primitive = SolidPrimitive()
+            primitive.type = SolidPrimitive.BOX
+            primitive.dimensions = [float(v) for v in b[3:6]]
+            pose = Pose()
+            pose.position.x, pose.position.y, pose.position.z = (float(v) for v in b[:3])
+            pose.orientation.w = 1.0
+            obj.primitives.append(primitive)
+            obj.primitive_poses.append(pose)
+        self._apply_world_object(obj)
+        self.obstacle_boxes = np.asarray(boxes, dtype=float)
+
+    def add_camera_obstacles(self, details):
+        """Turn the captured scene (minus table, target object and robot) into MoveIt obstacles."""
+        from .scene_obstacles import obstacle_points, table_patch, voxel_boxes
+        if not self.settings['scene_obstacles']:
+            print('scene_obstacles=false: planning with the virtual table only.', flush=True)
+            return
+        chain, extra = self.robot_link_positions(self.start_state)
+        points = obstacle_points(details['base_points'], details['plane'], details['object'], chain, extra)
+        boxes, voxel = voxel_boxes(points, voxel=float(self.settings['obstacle_voxel']),
+                                   pad=float(self.settings['obstacle_padding']))
+        boxes = np.vstack([boxes, table_patch(details['object'], details['plane'])[None, :]])
+        self.set_scene_obstacles(boxes)
+        if self.state_colliding(self.start_state):
+            # Something was wrongly kept (e.g. a cable at the robot): never block the robot at start.
+            self.set_scene_obstacles(None)
+            print('WARNING: camera obstacles touch the robot at its start position; they were removed. '
+                  'Planning with the virtual table only.', flush=True)
+            return
+        print(f'Obstacle avoidance: {len(points)} camera points -> {len(boxes) - 1} obstacle boxes '
+              f'(voxel {voxel * 100:.1f} cm, +{self.settings["obstacle_padding"] * 100:.0f} cm safety gap) '
+              'plus a table box under the object. The target object itself is left free.', flush=True)
+
+    def clear_obstacles_near(self, point, radius=0.25):
+        """Remove obstacle boxes near a point (e.g. the person's hand at handover)."""
+        if self.obstacle_boxes is None:
+            return
+        keep = np.linalg.norm(self.obstacle_boxes[:, :3] - np.asarray(point)[None, :], axis=1) > radius
+        if not keep.all():
+            self.set_scene_obstacles(self.obstacle_boxes[keep])
+
+    # ------------------------------------------------------------------ planning helpers
+    def state_colliding(self, state):
+        """True if the state hits the robot itself, the table or an obstacle."""
+        try:
+            with self.scene_monitor.read_only() as scene:
+                return bool(scene.is_state_colliding(state, self.group, False))
+        except (TypeError, AttributeError, RuntimeError) as exc:
+            if not getattr(self, '_collision_check_warned', False):
+                print(f'Collision pre-check unavailable ({exc}); relying on the planner.', flush=True)
+                self._collision_check_warned = True
+            return False
+
+    def ik_state(self, seed, xyz, orientation):
+        from moveit.core.robot_state import RobotState
+        from geometry_msgs.msg import Pose
+        goal = Pose()
+        goal.position.x, goal.position.y, goal.position.z = map(float, xyz)
+        goal.orientation = orientation
+        state = RobotState(self.robot.get_robot_model())
+        state.joint_positions = seed.joint_positions
+        state.update()
+        if not state.set_from_ik(self.group, goal, self.tool_link, float(self.settings['grasp_ik_timeout'])):
+            return None
+        state.update()
+        return state
+
+    def tool_matrix(self, state):
+        return (np.linalg.inv(np.asarray(state.get_global_link_transform(self.base_frame)))
+                @ np.asarray(state.get_global_link_transform(self.tool_link)))
+
+    def cartesian(self, start_state, xyz, orientation, min_fraction=0.999999):
+        """Straight-line, collision-checked move of the TCP; (plan or None, fraction)."""
         if not self.cartesian_client.wait_for_service(timeout_sec=3.0):
             raise RuntimeError("MoveIt /compute_cartesian_path service is unavailable")
+        from geometry_msgs.msg import Pose
+        goal = Pose()
+        goal.position.x, goal.position.y, goal.position.z = map(float, xyz)
+        goal.orientation = orientation
         request = GetCartesianPath.Request()
         request.header.frame_id = self.base_frame
-        request.start_state = robotStateToRobotStateMsg(pre_state)
+        request.start_state = robotStateToRobotStateMsg(start_state)
         request.group_name = self.group
         request.link_name = self.tool_link
-        pose.pose.position.x, pose.pose.position.y, pose.pose.position.z = map(float, xyz)
-        request.waypoints = [pose.pose]
+        request.waypoints = [goal]
         request.max_step = 0.005
         request.jump_threshold = 1.5
         request.avoid_collisions = True
@@ -371,28 +491,76 @@ class PickUp:
         future.add_done_callback(lambda _: done.set())
         if not done.wait(15.0):
             future.cancel()
-            raise RuntimeError("Cartesian approach service timed out")
+            raise RuntimeError("Cartesian path service timed out")
         response = future.result()
-        if (response is None or response.error_code.val != MoveItErrorCodes.SUCCESS
-                or response.fraction < 0.999999):
-            print(f"Cartesian approach incomplete: {getattr(response, 'fraction', 0.0):.1%}")
-            return pre_plan, None, None
+        fraction = float(getattr(response, 'fraction', 0.0) or 0.0)
+        if response is None or response.error_code.val != MoveItErrorCodes.SUCCESS or fraction < min_fraction:
+            return None, fraction
         trajectory = RobotTrajectory(self.robot.get_robot_model())
         trajectory.joint_model_group_name = self.group
-        trajectory.set_robot_trajectory_msg(pre_state, response.solution)
+        trajectory.set_robot_trajectory_msg(start_state, response.solution)
         if len(trajectory) < 2 or trajectory.duration <= 0:
-            print("Cartesian approach returned an empty or untimed trajectory.")
+            return None, fraction
+        return SimpleNamespace(trajectory=trajectory), fraction
+
+    def plan_pick_and_return(self, xyz, *, target_orientation, approach_axis):
+        """Collision-free plan: start -> pregrasp -> straight approach -> (close) -> straight lift -> start.
+
+        Cheap checks first (IK and collision of the grasp and pregrasp poses), so many candidate
+        grasps can be tried quickly; the slow planner only runs for grasps that can work.
+        Returns (outbound, approach, returning); returning has .lift (may be None) and .back.
+        """
+        self.verify_obstacles()
+        self.last_failure = ''
+        if self.start_state is None:
+            return None, None, None
+        grasp = self.ik_state(self.start_state, xyz, target_orientation)
+        if grasp is None:
+            self.last_failure = 'unreachable (no IK)'
+            return None, None, None
+        if self.state_colliding(grasp):
+            self.last_failure = 'gripper would hit the table or an obstacle at the grasp'
+            return None, None, None
+        pre_xyz = np.asarray(xyz) - self.settings["pregrasp_distance"] * np.asarray(approach_axis)
+        pre = self.ik_state(grasp, pre_xyz, target_orientation)
+        if pre is None:
+            self.last_failure = 'pregrasp unreachable (no IK)'
+            return None, None, None
+        if self.state_colliding(pre):
+            self.last_failure = 'gripper would hit an obstacle at the pregrasp'
+            return None, None, None
+        self.last_failure = 'planned'          # from here on the slow planner runs
+        self.planning.set_start_state(robot_state=self.start_state)
+        self.planning.set_goal_state(robot_state=pre)
+        pre_plan = self.planning.plan()
+        if not pre_plan or len(pre_plan.trajectory) == 0:
+            print("Pregrasp planning failed (no collision-free path).")
+            return None, None, None
+        pre_state = pre_plan.trajectory[len(pre_plan.trajectory) - 1]
+        approach_plan, fraction = self.cartesian(pre_state, xyz, target_orientation)
+        if approach_plan is None:
+            print(f"Cartesian approach incomplete: {fraction:.1%}")
             return pre_plan, None, None
-        approach_plan = SimpleNamespace(trajectory=trajectory)
-        self.planning.set_start_state(robot_state=trajectory[len(trajectory) - 1])
+        grasp_state = approach_plan.trajectory[len(approach_plan.trajectory) - 1]
+        # Lift straight up first, so the object is not dragged across the table or into neighbours.
+        lift_plan = None
+        lift = float(self.settings['lift_distance'])
+        if lift > 0:
+            up = np.asarray(xyz, dtype=float) + np.array([0.0, 0.0, lift])
+            lift_plan, fraction = self.cartesian(grasp_state, up, target_orientation, min_fraction=0.5)
+            if lift_plan is None:
+                print(f'Straight lift possible only {fraction:.0%}; returning directly from the grasp.')
+        back_from = (lift_plan.trajectory[len(lift_plan.trajectory) - 1] if lift_plan else grasp_state)
+        self.planning.set_start_state(robot_state=back_from)
         self.planning.set_goal_state(robot_state=self.start_state)
         return_plan = self.planning.plan()
         if not return_plan or len(return_plan.trajectory) == 0:
             print("Return planning failed.")
             return pre_plan, approach_plan, None
         self.publish_target_and_paths(approach_plan, return_plan, pre_plan)
-        print(f"Pregrasp offset: {self.settings['pregrasp_distance']:.3f} m; Cartesian approach complete.")
-        return pre_plan, approach_plan, return_plan
+        print(f"Pregrasp offset: {self.settings['pregrasp_distance']:.3f} m; Cartesian approach complete"
+              + (f"; straight lift {lift * 100:.0f} cm." if lift_plan else "."))
+        return pre_plan, approach_plan, SimpleNamespace(lift=lift_plan, back=return_plan)
 
     def plan_hand_handover(self, hand):
         """Try several handover poses near the palm: IK check first, then a full plan."""
@@ -410,6 +578,7 @@ class PickUp:
         palm = np.array([hand.point.x, hand.point.y, hand.point.z], dtype=float)
         if not np.all(np.isfinite(palm)):
             raise ValueError('Invalid hand position')
+        self.clear_obstacles_near(palm)      # the person may have been in view when the scene was captured
         self.planning.set_start_state_to_current_state()
         state = self.planning.get_start_state()
         if state is None:

@@ -1,8 +1,9 @@
-"""Top-down grasp candidates from the depth point cloud alone (no AnyGrasp, no GPU, no licence).
+"""Grasp candidates from the depth point cloud alone (no AnyGrasp, no GPU, no licence).
 
-Ported from the pyAgxArm pipeline (piper_auto_handover.py): fit the table as a (possibly tilted)
-plane, keep the selected points that stand on it, measure the object's top, centre and long axis,
-and close the fingers across the short side, approaching straight down.
+Ported from the pyAgxArm pipeline (piper_auto_handover.py) and extended: fit the table as a (possibly
+tilted) plane, keep the selected points that stand on it, then try many grasps - straight down,
+tilted 15-45 deg from several sides, and side grasps for tall objects - with the wrist turned all the
+way round, measuring the real object width for each, so the object can lie in any pose.
 
 The result is returned as AnyGrasp-style Candidate objects in the camera (cloud) frame, so the
 existing preview, ranking, planning and execution code is used unchanged. GraspNet convention:
@@ -107,14 +108,92 @@ def measure_object(base_pts, mask, plane):
     table_z = a * mid[0] + b * mid[1] + c
     top = float(np.percentile(obj[:, 2], 95))
     return dict(xy=mid, top=top, table=float(table_z), height=top - table_z, width=width,
-                length=length, short_axis=short_axis, points=len(obj))
+                length=length, short_axis=short_axis, points=len(obj), pts=obj)
 
 
-def depth_candidates(points, mask, base_from_camera, max_opening, gripper_height=0.03):
-    """Candidates (best first) for a top-down grasp of the selected object.
+TILTS = (15.0, 30.0, 45.0)       # tilted approaches (deg from straight down)
+YAW_STEP = 15.0                  # wrist angles tried around each approach (deg)
+SIDE_MIN_HEIGHT = 0.05           # side grasps only for objects at least this tall (m)
+MAX_CANDIDATES = 60
+
+
+def _clearance(tilt_deg):
+    """How high tcp_link must stay above the table for this approach tilt (m)."""
+    return FINGER_CLEARANCE if tilt_deg < 20 else 0.020 if tilt_deg < 60 else 0.015
+
+
+def grasp_poses(o, max_opening):
+    """All grasps that fit the object, best first: list of dicts (approach, closing, tcp, width, ...).
+
+    Approaches: straight down; tilted 15/30/45 deg from the robot side, the left and the right
+    (15 deg also from the far side); horizontal side grasps for tall objects. For each approach the
+    finger closing direction is swept all the way round in YAW_STEP steps, and the real object width
+    along that direction is measured from the points, so any object pose is handled.
+    """
+    pts = o['pts']
+    radial = np.asarray(o['xy'], dtype=float)
+    radial = radial / np.linalg.norm(radial) if np.linalg.norm(radial) > 1e-6 else np.array([1.0, 0.0])
+    rad3 = np.array([radial[0], radial[1], 0.0])
+    left3 = np.array([-radial[1], radial[0], 0.0])
+    down = np.array([0.0, 0.0, -1.0])
+    up = np.array([0.0, 0.0, 1.0])
+    families = [(down, rad3, 0.0, 'top-down', 0.0)]
+    for tilt in TILTS:
+        t = np.radians(tilt)
+        for d, name, pen in ((rad3, 'robot side', 0.0), (left3, 'left', 0.05),
+                             (-left3, 'right', 0.05), (-rad3, 'far side', 0.12)):
+            if name == 'far side' and tilt > 15:
+                continue
+            families.append((down * np.cos(t) + d * np.sin(t), d, tilt, f'tilted {tilt:.0f} deg from the {name}', pen))
+    if o['height'] >= SIDE_MIN_HEIGHT:
+        for d, name, pen in ((rad3, 'robot side', 0.20), (left3, 'left', 0.25), (-left3, 'right', 0.25)):
+            families.append((d.copy(), d, 90.0, f'side grasp from the {name}', pen))
+    out = []
+    for a, d, tilt, label, pen in families:
+        a = a / np.linalg.norm(a)
+        e1 = np.cross(up, d)
+        e1 /= np.linalg.norm(e1)
+        e2 = np.cross(a, e1)
+        pa = pts @ a
+        near = float(np.percentile(pa, 2))
+        depth = float(np.percentile(pa, 98)) - near
+        for phi in np.arange(0.0, 360.0, YAW_STEP):
+            c = np.cos(np.radians(phi)) * e1 + np.sin(np.radians(phi)) * e2
+            if tilt >= 60 and abs(c[2]) > 0.5:          # side grasp: fingers must not press on the table
+                continue
+            b = np.cross(a, c)
+            pc, pb = pts @ c, pts @ b
+            c_lo, c_hi = np.percentile(pc, 2), np.percentile(pc, 98)
+            width = float(c_hi - c_lo)
+            if width + WIDTH_MARGIN > max_opening:
+                continue
+            s = near + min(0.5 * depth, 0.03)
+            tcp = a * s + c * 0.5 * (c_lo + c_hi) + b * 0.5 * (np.percentile(pb, 2) + np.percentile(pb, 98))
+            floor = min(o['table'] + _clearance(tilt), o['top'] - 0.006)   # flat objects: just below the top
+            if tcp[2] < floor:
+                if a[2] < -0.3:                          # move back along the approach until high enough
+                    tcp = tcp - a * (floor - tcp[2]) / (-a[2])
+                else:
+                    tcp = tcp + up * (floor - tcp[2])
+            if tcp @ a < near + 0.004 or tcp[2] > o['top'] - 0.005:
+                continue                                 # fingers would not reach the object
+            out.append(dict(approach=a, closing=c, tcp=tcp, width=width, tilt=tilt, label=label,
+                            penalty=pen))
+    if not out:
+        return out
+    w_min = min(g['width'] for g in out)
+    for g in out:
+        g['score'] = 1.0 - g['penalty'] - 0.004 * g['tilt'] - 0.4 * (g['width'] - w_min) / max_opening
+    out.sort(key=lambda g: -g['score'])
+    return out
+
+
+def depth_candidates(points, mask, base_from_camera, max_opening, gripper_height=0.03, details=None):
+    """Candidates (best first) for grasping the selected object from many directions.
 
     points: N x 3 cloud in the camera frame; mask: selected points; base_from_camera: 4x4.
-    Returns (candidates, info) - info describes the measured object for printing.
+    Returns (candidates, info) - info describes the measured object for printing. If details is a
+    dict it receives the base-frame points, table plane and object measurement (for obstacles).
     """
     T = np.asarray(base_from_camera, dtype=float)
     pts = np.asarray(points, dtype=float)
@@ -129,36 +208,26 @@ def depth_candidates(points, mask, base_from_camera, max_opening, gripper_height
                          f'the selected object ({where}). Draw the box around the object only, and '
                          'make sure the table next to it is visible to the camera.')
     o = measure_object(base, m, plane)
-    need = o['width'] + WIDTH_MARGIN
-    if need > max_opening:
-        raise ValueError(f"Object is {o['width'] * 1000:.0f} mm wide; the gripper opens "
-                         f'{max_opening * 1000:.0f} mm. Pick a narrower object or side.')
-    depth_into = min(0.5 * o['height'], 0.03)
-    z = max(o['top'] - depth_into, o['table'] + FINGER_CLEARANCE)
-    if z > o['top'] - 0.005:
-        z = o['top'] - 0.005
-    tcp = np.array([o['xy'][0], o['xy'][1], z])
-    width = min(max_opening, need + 0.01)
+    if details is not None:
+        details.update(base_points=base, plane=plane, object=o)
+    poses = grasp_poses(o, max_opening)
+    if not poses:
+        raise ValueError(f'No grasp fits: the object is wider than {(max_opening - WIDTH_MARGIN) * 1000:.0f} mm '
+                         f"in every direction (measured about {o['width'] * 1000:.0f} x {o['length'] * 1000:.0f} mm); "
+                         f'the gripper opens {max_opening * 1000:.0f} mm. Pick a narrower object.')
     R_cb = T[:3, :3].T
     candidates = []
-    approach = np.array([0.0, 0.0, -1.0])
-    for k, flip in enumerate((1.0, -1.0)):                  # same grasp, wrist turned 180 deg
-        for tilt_deg, score in ((0.0, 0.9), (8.0, 0.7)):    # small tilt helps reach the far side
-            s = np.array([*(flip * o['short_axis']), 0.0])
-            radial = np.array([tcp[0], tcp[1], 0.0])
-            radial = radial / max(np.linalg.norm(radial), 1e-9)
-            t = math.radians(tilt_deg)
-            appr = approach * math.cos(t) + radial * math.sin(t)
-            appr /= np.linalg.norm(appr)
-            closing = s - appr * (s @ appr)
-            closing /= np.linalg.norm(closing)
-            third = np.cross(appr, closing)
-            R_base = np.column_stack([appr, closing, third])
-            candidates.append(candidate_from_fields(
-                score - 0.05 * k, width, gripper_height, 0.0,
-                R_cb @ R_base, R_cb @ (tcp - T[:3, 3])))
-    info = (f"object at x {tcp[0]:.3f} y {tcp[1]:.3f} m, {o['height'] * 100:.1f} cm tall, "
+    for g in poses[:MAX_CANDIDATES]:
+        R_base = np.column_stack([g['approach'], g['closing'], np.cross(g['approach'], g['closing'])])
+        candidates.append(candidate_from_fields(
+            g['score'], min(max_opening, g['width'] + WIDTH_MARGIN + 0.01), gripper_height, 0.0,
+            R_cb @ R_base, R_cb @ (g['tcp'] - T[:3, 3])))
+    if details is not None:
+        details['labels'] = [g['label'] for g in poses[:MAX_CANDIDATES]]
+    kinds = sorted({g['label'].split(' from')[0] for g in poses[:MAX_CANDIDATES]})
+    best = poses[0]['tcp']
+    info = (f"object at x {o['xy'][0]:.3f} y {o['xy'][1]:.3f} m, {o['height'] * 100:.1f} cm tall, "
             f"{o['width'] * 1000:.0f} x {o['length'] * 1000:.0f} mm, table z {o['table']:+.3f} m "
             f"(found {plane[4]}, tilt {math.degrees(math.atan(math.hypot(plane[0], plane[1]))):.1f} deg), "
-            f"grasp tcp z {z:+.3f} m")
+            f"best grasp tcp z {best[2]:+.3f} m; {len(poses)} grasps fit ({', '.join(kinds)})")
     return candidates, info
