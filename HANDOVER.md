@@ -23,6 +23,7 @@ It lists every command needed, in the order you run them.
 - [One-time setup](#one-time-setup)
 - [Run the handover (5 terminals)](#run-the-handover-5-terminals)
 - [Grasp backends](#grasp-backends)
+- [Grasp by object shape](#grasp-by-object-shape)
 - [Useful parameters](#useful-parameters)
 - [After a STOP or power cycle](#after-a-stop-or-power-cycle)
 - [Updating the code](#updating-the-code)
@@ -65,10 +66,18 @@ Inside `pick_up`:
 2. **Find grasps.**
    - `depth_grasp.py` (no GPU) or AnyGrasp proposes many grasps: top-down, tilted
      15–45° from several sides, and side grasps for tall objects.
+   - With `depth`, the object's rough shape decides which grasps come first
+     (see [Grasp by object shape](#grasp-by-object-shape)): a cup is grasped on
+     its rim away from the handle, a tall object from the side.
+   - The table seen by the camera is compared with the robot's table, and the
+     camera height is corrected if they differ (`table_height_correction`).
    - The rest of the camera scene (minus the table, the object and the robot)
      becomes obstacle boxes in MoveIt (`scene_obstacles.py`).
 3. **Plan and grasp.**
-   - Each grasp gets a fast IK and collision check first.
+   - Each grasp gets a fast IK and collision check first. If the first arm
+     configuration collides, up to `ik_attempts` other configurations are tried.
+   - The object and `object_clearance` around it are kept free of obstacle
+     boxes, so the gripper has room.
    - Then MoveIt plans to the pre-grasp pose, followed by a straight approach,
      close, a straight lift, and a return.
    - If the gripper closes fully, the object was missed. The arm opens, lifts,
@@ -142,6 +151,42 @@ the camera is moved.
 
 Measured accuracy here: about 4.5 mm near the calibration samples, 21–30 mm far
 away from them. Keep objects in the area where you calibrated.
+
+```bash
+ros2 run auto_calibration calibrate --marker-size 0.04 --tcp-offset 0 0 0.10425 0 0 0
+```
+
+Use the real side length of the marker's black square (in metres) for
+`--marker-size`. For a good result:
+
+- Fix the marker **rigidly and flat on the gripper**, facing the camera.
+- Make sure it is the **only** marker the camera can see.
+- Clear the space around the arm, so fewer poses fail to plan.
+- Aim for 20 or more samples with the gripper tilted in different directions.
+  A warning that rotations are weak in one direction means a poor result.
+
+At the end the tool asks `Start TF publishing? [y/n]`. If you answer `y`, it
+publishes the result itself, so do not also start terminal 2 (it would fail with
+`Another process already owns camera_link`). A segmentation fault after
+`Calibration saved` is harmless.
+
+**Check a new calibration** with a plan-only run (terminal 5). The line
+`Table height correction: ... shifted by ...` should show 1 cm or less, and the
+warning `camera obstacles touch the robot at its start position` should not
+appear. In RViz, the table cloud should lie flat on the virtual table and the
+arm's points should overlap the robot model.
+
+**Go back to an earlier calibration.** Each run backs up the previous result:
+
+```bash
+ls -lt ~/.ros2/easy_handeye2/calibrations/
+```
+
+```bash
+cp ~/.ros2/easy_handeye2/calibrations/piper_h_realsense_eob.calib.backup-<number> ~/.ros2/easy_handeye2/calibrations/piper_h_realsense_eob.calib
+```
+
+Then restart terminal 2.
 
 ### 5. Hand detector environment
 
@@ -258,6 +303,20 @@ When the plans look right, stop it with `Ctrl+C` and run the real task:
 ros2 run piper_pick_up pick_up --ros-args -p anygrasp_backend:=depth -p plan_only:=false -p touch_distance:=0.08 -p touch_hold_seconds:=0.5
 ```
 
+For a cup or mug, add `-p grasp_shape:=container`. This command completed the
+whole task with a mug on the arm:
+
+```bash
+ros2 run piper_pick_up pick_up --ros-args -p anygrasp_backend:=depth -p plan_only:=false -p ik_attempts:=6 -p grasp_shape:=container -p touch_distance:=0.08 -p touch_hold_seconds:=0.5
+```
+
+To keep a log for checking afterwards, add `2>&1 | tee ~/pick_log.txt` to the
+end of the command, then:
+
+```bash
+grep -n -e "Depth grasp" -e "Table height" -e "Selected candidate" -e "Grasp check" -e "MISSED" -e "Planning summary" ~/pick_log.txt
+```
+
 In the operator window:
 
 1. Click the object you want handed over and confirm the grasp.
@@ -270,11 +329,17 @@ Lines to look for in terminal 5:
 
 | Log line | Meaning |
 | --- | --- |
+| `Table height correction: ... shifted by +X cm` | Camera heights corrected by X; large X means the calibration is off |
+| `WARNING: the camera sees the table at ... Not corrected` | Calibration error over `max_table_correction`: recalibrate |
+| `Depth grasp: open container ... / tall object ... / ...` | The detected shape and the object's size |
+| `Selected candidate pose N (rim grasp at 240 deg)` | The grasp that was planned, and its type |
 | `Obstacle avoidance: N camera points -> M obstacle boxes` | Scene obstacles were added |
 | `Rejected quickly: ...` | Grasps dropped by the IK / collision pre-check |
 | `Grasp check: object held` | Grasp succeeded |
 | `GRASP MISSED` | Fingers closed fully; the arm opens, returns and retries |
 | `hand hidden behind the object` | Release triggered by a hidden hand after touching |
+| `Capture skipped: No recent 3D hand position` | The hand detector has no 3D palm yet; keep the open palm in view |
+| `Planning summary: 0/60 ...` | No grasp could be planned; the summary says why |
 
 Stop everything with `Ctrl+C` in each terminal, terminal 5 first.
 
@@ -293,6 +358,29 @@ AnyGrasp plan-only test:
 ```bash
 ros2 run piper_pick_up pick_up --ros-args -p anygrasp_backend:=conda -p plan_only:=true
 ```
+
+## Grasp by object shape
+
+With `anygrasp_backend:=depth`, the program measures the object and decides
+which grasps to try first. The others stay as fallbacks.
+
+| Shape | How it is recognised | Grasps tried first |
+| --- | --- | --- |
+| `container` (cup, mug, bowl) | Top is a ring, not a filled surface | Rim grasp: one finger inside, closing across the wall, on the side facing the robot, away from a handle. Works for mugs wider than the gripper. |
+| `tall` (bottle, can) | Height over 1.3 × width, and at least 8 cm | Side grasps around the middle |
+| `flat` | Under 3 cm tall | Only steep grasps from above |
+| `long` | Length over 2 × width | Across the short side |
+| `compact` | Anything else | Across the narrowest side |
+
+The `Depth grasp:` line shows the result, for example
+`[top ring: middle 16% filled, seen on 12/12 sides]`. An open cup is detected
+when the middle is under 10 % filled and the rim is seen on at least 9 of 12
+sides. Depth noise inside a cup can hide the opening; then set the shape
+yourself with `-p grasp_shape:=container` (also `tall`, `flat`, `long`,
+`compact`; default `auto`).
+
+A rim grasp opens only to about 4.8 cm around a thin wall, so it tolerates
+about ±2 cm of camera position error. Wide top-down grasps tolerate much less.
 
 ## Useful parameters
 
@@ -318,6 +406,13 @@ Add any of these as `-p name:=value` after `--ros-args`.
 | `grasp_max_plans` | `8` | Full plans tried per attempt |
 | `grasp_retries` | `2` | New tries after a missed grasp |
 | `retry_confirm` | `true` | Ask in the window before each retry |
+| `grasp_shape` | `auto` | Object shape: `auto`, `container`, `tall`, `flat`, `long`, `compact` |
+| `ik_attempts` | `12` | Arm configurations tried per grasp before rejecting it (6 is faster) |
+| `ik_seed_spread` | `1.2` | How far (rad) the extra configurations are spread |
+| `object_clearance` | `0.06` | Free space (m) kept around the object in the obstacle map |
+| `table_height_correction` | `true` | Correct the camera height with the robot's table |
+| `table_z` | `nan` | Robot table height (m); `nan` = use the virtual table |
+| `max_table_correction` | `0.08` | Larger errors (m) are not corrected; recalibrate instead |
 
 ## After a STOP or power cycle
 
@@ -332,6 +427,21 @@ ros2 service call /enable_agx_arm std_srvs/srv/SetBool "{data: true}"
 ```
 
 After a power cycle, also bring `can0` up again (see [CAN interface](#3-can-interface)).
+
+**Open or close the gripper by hand** (for example to free an object after a
+cancelled handover). Stop terminal 5 first. Close:
+
+```bash
+ros2 action send_goal /gripper_controller/follow_joint_trajectory control_msgs/action/FollowJointTrajectory "{trajectory: {joint_names: [gripper], points: [{positions: [0.0], time_from_start: {sec: 2}}]}}"
+```
+
+Open (70 mm):
+
+```bash
+ros2 action send_goal /gripper_controller/follow_joint_trajectory control_msgs/action/FollowJointTrajectory "{trajectory: {joint_names: [gripper], points: [{positions: [0.07], time_from_start: {sec: 2}}]}}"
+```
+
+Gripper status: `ros2 topic echo /feedback/gripper_status --once`.
 
 ## Updating the code
 
@@ -370,11 +480,26 @@ git checkout main && git merge my-test-branch && git push
 | Start state in collision | Obstacle boxes overlapped the arm; the code retries without them. Clear the area around the arm |
 | `conda: command not found` | Run `source ~/miniconda3/bin/activate` first |
 | Arm jerks or commands fight each other | Another program (for example a pyAgxArm script) is also talking to the arm over CAN. Run only one at a time |
+| `Expected one running Piper H move_group` | Two bringups are running. Stop both, run `pkill -f move_group; pkill -f ros2_control_node; pkill -f agx_arm_ctrl; pkill -f rviz2`, then start one bringup |
+| Bringup says `已偵測到現有的 Piper driver` | A driver is already running; do not start a second one |
+| `Did not receive robot state` | MoveIt had no joint states yet. The program now waits up to 8 s; if it still fails, check bringup with `ros2 topic hz /feedback/joint_states` |
+| Selection window closes, `not part of the same tree` | Terminal 2 (calibration) is not running |
+| `Only N selected points stand above the table` | Draw the box tighter around the object, or the calibration is tilted |
+| Many grasps `hit the table or an obstacle` | Run `grep -n "Found a contact between" ~/pick_log.txt` to see what is hit; try `-p scene_obstacles:=false` |
+| `GRASP MISSED` with a large `Table height correction` | The camera calibration is off; recalibrate. For cups use `grasp_shape:=container` |
+| Hand found only after several `Capture skipped` | Check terminal 4 for `[WARN]` lines; check `ros2 topic hz /camera/camera/aligned_depth_to_color/image_raw` |
 
 ## Status
 
 - Working on the arm: object selection, depth grasp, lift, handover to a
   detected hand, automatic release on touch, return to start.
+- Working on the arm (24 Dec 2026): camera obstacle avoidance with
+  collision-aware IK, table height correction, and the full task with a mug
+  using a rim grasp (`grasp_shape:=container`), including handle avoidance.
+- Known issues: the current calibration is about 5 cm off (height corrected,
+  sideways not), so recalibrate; automatic cup detection can miss a mug whose
+  opening looks filled; the hand can take up to about 25 s to be found.
 - Tested offline only, still to be confirmed on the arm: hidden-hand release,
-  camera obstacle avoidance, multi-angle grasps and grasp retries.
+  shape detection for tall, flat and long objects, and the AnyGrasp `conda`
+  backend.
 - Not verified: grasp force; safety with a real person in the workspace.
