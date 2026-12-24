@@ -209,7 +209,7 @@ def depth_candidates(points, mask, base_from_camera, max_opening, gripper_height
                          'make sure the table next to it is visible to the camera.')
     o = measure_object(base, m, plane)
     if details is not None:
-        details.update(base_points=base, plane=plane, object=o)
+        details.update(base_points=base, plane=plane, object=o, selected=m)
     poses = grasp_poses(o, max_opening)
     if not poses:
         raise ValueError(f'No grasp fits: the object is wider than {(max_opening - WIDTH_MARGIN) * 1000:.0f} mm '

@@ -161,7 +161,7 @@ class PickUp:
             "scene_obstacles": True, "obstacle_voxel": 0.02, "obstacle_padding": 0.01,
             "grasp_ik_timeout": 0.05, "grasp_max_plans": 8, "lift_distance": 0.08,
             "grasp_retries": 2, "grasp_min_width": 0.004, "retry_confirm": True,
-            "ik_attempts": 12, "ik_seed_spread": 1.2,
+            "ik_attempts": 12, "ik_seed_spread": 1.2, "object_clearance": 0.06,
         }
         for name, default in defaults.items():
             self.node.declare_parameter(name, default)
@@ -411,14 +411,17 @@ class PickUp:
 
     def add_camera_obstacles(self, details):
         """Turn the captured scene (minus table, target object and robot) into MoveIt obstacles."""
-        from .scene_obstacles import obstacle_points, table_patch, voxel_boxes
+        from .scene_obstacles import drop_boxes_in_zone, obstacle_points, table_patch, voxel_boxes
         if not self.settings['scene_obstacles']:
             print('scene_obstacles=false: planning with the virtual table only.', flush=True)
             return
         chain, extra = self.robot_link_positions(self.start_state)
-        points = obstacle_points(details['base_points'], details['plane'], details['object'], chain, extra)
+        clearance = float(self.settings['object_clearance'])
+        points = obstacle_points(details['base_points'], details['plane'], details['object'], chain, extra,
+                                 selected=details.get('selected'), clearance=clearance)
         boxes, voxel = voxel_boxes(points, voxel=float(self.settings['obstacle_voxel']),
                                    pad=float(self.settings['obstacle_padding']))
+        boxes = drop_boxes_in_zone(boxes, details['object'], clearance)
         boxes = np.vstack([boxes, table_patch(details['object'], details['plane'])[None, :]])
         self.set_scene_obstacles(boxes)
         if self.state_colliding(self.start_state):
@@ -429,7 +432,7 @@ class PickUp:
             return
         print(f'Obstacle avoidance: {len(points)} camera points -> {len(boxes) - 1} obstacle boxes '
               f'(voxel {voxel * 100:.1f} cm, +{self.settings["obstacle_padding"] * 100:.0f} cm safety gap) '
-              'plus a table box under the object. The target object itself is left free.', flush=True)
+              f'plus a table box under the object. The target object and {clearance * 100:.0f} cm around it are left free.', flush=True)
 
     def clear_obstacles_near(self, point, radius=0.25):
         """Remove obstacle boxes near a point (e.g. the person's hand at handover)."""

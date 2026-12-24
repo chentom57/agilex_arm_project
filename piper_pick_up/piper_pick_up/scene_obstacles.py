@@ -42,21 +42,51 @@ def remove_robot(points, chain, extra=(), radius=ROBOT_RADIUS):
     return points[keep]
 
 
-def obstacle_points(base_pts, plane, obj, chain=(), extra=()):
-    """Scene points (base frame) that are obstacles for the pick."""
+def free_zone(obj, clearance=OBJECT_MARGIN):
+    """(centre xy, radius, top z) of the column around the target that must stay free.
+
+    The gripper is much wider than its fingers, so the column is the object's half diagonal
+    plus clearance (about half the gripper's width) and reaches OBJECT_HEADROOM above its top.
+    """
+    radius = 0.5 * float(np.hypot(obj['width'], obj['length'])) + float(clearance)
+    return np.asarray(obj['xy'], dtype=float), radius, float(obj['top']) + OBJECT_HEADROOM
+
+
+def obstacle_points(base_pts, plane, obj, chain=(), extra=(), selected=None, clearance=OBJECT_MARGIN):
+    """Scene points (base frame) that are obstacles for the pick.
+
+    selected: optional boolean mask of the points inside the operator's selection box; those
+    are the object (and its edges) and never become obstacles.
+    """
     a, b, c = plane[:3]
     p = np.asarray(base_pts, dtype=float)
-    p = p[np.isfinite(p).all(axis=1)]
+    ok = np.isfinite(p).all(axis=1)
+    if selected is not None:
+        ok &= ~np.asarray(selected, dtype=bool)
+    p = p[ok]
     r = np.hypot(p[:, 0], p[:, 1])
     p = p[(r < REACH) & (p[:, 2] < MAX_HEIGHT)]
     h = p[:, 2] - (a * p[:, 0] + b * p[:, 1] + c)
     p = p[h > TABLE_GAP]
-    clear = 0.5 * float(np.hypot(obj['width'], obj['length'])) + OBJECT_MARGIN
-    d = np.linalg.norm(p[:, :2] - np.asarray(obj['xy'])[None, :], axis=1)
-    p = p[~((d < clear) & (p[:, 2] < obj['top'] + OBJECT_HEADROOM))]
+    xy, clear, top = free_zone(obj, clearance)
+    d = np.linalg.norm(p[:, :2] - xy[None, :], axis=1)
+    p = p[~((d < clear) & (p[:, 2] < top))]
     if len(chain) or len(extra):
         p = remove_robot(p, chain, extra)
     return p
+
+
+def drop_boxes_in_zone(boxes, obj, clearance=OBJECT_MARGIN):
+    """Remove boxes that reach into the free column (voxel size and padding make boxes grow)."""
+    boxes = np.asarray(boxes, dtype=float)
+    if len(boxes) == 0:
+        return boxes
+    xy, clear, top = free_zone(obj, clearance)
+    lo, hi = boxes[:, :2] - 0.5 * boxes[:, 3:5], boxes[:, :2] + 0.5 * boxes[:, 3:5]
+    nearest = np.clip(xy[None, :], lo, hi)                   # closest point of each footprint
+    inside = np.linalg.norm(nearest - xy[None, :], axis=1) < clear
+    below = boxes[:, 2] - 0.5 * boxes[:, 5] < top
+    return boxes[~(inside & below)]
 
 
 def voxel_boxes(points, voxel=0.02, pad=0.01, min_count=3, max_boxes=2500):
