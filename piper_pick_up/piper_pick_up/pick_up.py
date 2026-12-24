@@ -162,6 +162,7 @@ class PickUp:
             "grasp_ik_timeout": 0.05, "grasp_max_plans": 8, "lift_distance": 0.08,
             "grasp_retries": 2, "grasp_min_width": 0.004, "retry_confirm": True,
             "ik_attempts": 12, "ik_seed_spread": 1.2, "object_clearance": 0.06,
+            "table_height_correction": True, "table_z": float("nan"), "max_table_correction": 0.08,
         }
         for name, default in defaults.items():
             self.node.declare_parameter(name, default)
@@ -303,6 +304,7 @@ class PickUp:
                     objects.append(values)
                 if not np.allclose(objects[0], objects[1], atol=1e-6):
                     raise RuntimeError('Virtual table differs between move_group and pickup planner')
+                self.virtual_table_top = float(objects[0][3] + 0.5 * objects[0][2])
             if require_cloud:
                 for name, world in (('move_group', remote_world), ('pickup planner', local_world)):
                     if not world.octomap.octomap.data or not world.octomap.header.frame_id:

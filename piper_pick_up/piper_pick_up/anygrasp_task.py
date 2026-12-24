@@ -223,6 +223,53 @@ def execute_task(app, outbound, approach, returning, operator_gui, confirm=True)
             app.gripper = None
 
 
+def table_height_correction(app, points, mask, base_from_camera):
+    """Shift camera heights so the table seen by the camera is where the robot's table really is.
+
+    The robot stands on the table, so the table height in base_link is known (table_z, or the
+    top of the virtual table). The hand-eye calibration is less accurate far from where it was
+    sampled; a few cm of height error makes every grasp aim into the table. Only the height is
+    corrected (sideways error is not). Returns the corrected 4x4 base_from_camera.
+    """
+    from .depth_grasp import depth_candidates
+    import math
+    import numpy as np
+    if not app.settings['table_height_correction']:
+        return base_from_camera
+    table = float(app.settings['table_z'])
+    if not math.isfinite(table):
+        table = getattr(app, 'virtual_table_top', None)
+    if table is None:
+        print('Table height correction skipped: no virtual table height known (set -p table_z:=...).',
+              flush=True)
+        return base_from_camera
+    details = {}
+    try:
+        depth_candidates(points, mask, base_from_camera, app.max_opening,
+                         app.settings['gripper_height'], details=details)
+    except ValueError:
+        pass
+    if 'plane' not in details:
+        print('Table height correction skipped: the table around the object was not found.', flush=True)
+        return base_from_camera
+    a, b, c = details['plane'][:3]
+    x, y = (float(v) for v in details['object']['xy'])
+    seen = a * x + b * y + c
+    dz = table - seen
+    limit = float(app.settings['max_table_correction'])
+    if abs(dz) > limit:
+        print(f'WARNING: the camera sees the table at z {seen:+.3f} m but it is at {table:+.3f} m '
+              f'({dz * 100:+.1f} cm, more than {limit * 100:.0f} cm). Not corrected: recalibrate the camera.',
+              flush=True)
+        return base_from_camera
+    print(f'Table height correction: the camera sees the table at z {seen:+.3f} m near the object, the '
+          f'robot\'s table is at {table:+.3f} m; camera heights shifted by {dz * 100:+.1f} cm '
+          '(hand-eye calibration error at this spot; recalibrate if this is large).', flush=True)
+    corrected = np.array(base_from_camera, dtype=float, copy=True)
+    corrected[2, 3] += dz
+    return corrected
+
+
 def run_anygrasp(app):
     """One fresh scene; try valid poses by score until all stages are planned."""
     from pathlib import Path
@@ -278,6 +325,7 @@ def run_anygrasp(app):
                 target_mask=point_mask, voxel_size=app.settings['voxel_size'], max_points=app.settings['max_points'],
                 max_depth=app.settings['max_camera_depth'], min_roi_points=app.settings['min_roi_points'])
             print(f'Sending {len(points)} scene points; {int(mask.sum())} points are inside the selected image region.', flush=True)
+            base_from_camera = table_height_correction(app, points, mask, base_from_camera)
             details = {}
             if client is None:
                 stage = "Depth-camera grasp"
