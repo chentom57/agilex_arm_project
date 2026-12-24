@@ -150,6 +150,19 @@ def execute_task(app, outbound, approach, returning, operator_gui):
             if not operator_gui.run_interruptible(release):
                 return False
             print('Handover target reached; gripper opened.')
+            stage[0] = 'Return after release'
+            import time
+            time.sleep(1.5)                     # give the person time to take the object away
+            app.planning.set_start_state_to_current_state()
+            app.planning.set_goal_state(robot_state=app.start_state)
+            back = app.planning.plan()
+            if not back or len(back.trajectory) == 0:
+                print('Return planning failed; the arm stays at the handover position.', flush=True)
+                return False
+            if not operator_gui.run_interruptible(
+                    lambda stop: not stop.is_set() and app.execute_plan(back, 'Return after release')):
+                return False
+            print('Arm returned to the start position. Handover complete.', flush=True)
         return True
     except (OSError, RuntimeError, TimeoutError, ValueError, TransformException) as exc:
         print(f'{stage[0]} failed: {exc}. Stopping subsequent steps.')
@@ -166,6 +179,7 @@ def run_anygrasp(app):
     from ament_index_python.packages import get_package_share_directory
     from .camera_capture import capture_cloud
     from .docker_client import DockerClient
+    from .conda_client import CondaClient
     from .live_input import image_mask_to_point_mask, prepare_cloud, ranked_candidates
     from .target_selection import OperatorGUI
     import time
@@ -173,9 +187,16 @@ def run_anygrasp(app):
     stage = "Docker/model preflight"
     operator_gui = None
     try:
-        client = DockerClient(app.settings, Path(get_package_share_directory('piper_pick_up'))
-                              / 'scripts/anygrasp_worker.py')
-        client.preflight()
+        backend = app.settings['anygrasp_backend']
+        if backend == 'depth':
+            client = None
+            print('Depth-camera grasp mode: no AnyGrasp. Top-down grasp of the selected object '
+                  '(small objects standing on the table).', flush=True)
+        else:
+            Client = CondaClient if backend == 'conda' else DockerClient
+            client = Client(app.settings, Path(get_package_share_directory('piper_pick_up'))
+                            / 'scripts/anygrasp_worker.py')
+            client.preflight()
         print('The arm will remain where it is. Planning starts from the joint position recorded when this program launched.')
         time.sleep(.5)
         stage = "Manual target selection"
@@ -200,8 +221,15 @@ def run_anygrasp(app):
             target_mask=point_mask, voxel_size=app.settings['voxel_size'], max_points=app.settings['max_points'],
             max_depth=app.settings['max_camera_depth'], min_roi_points=app.settings['min_roi_points'])
         print(f'Sending {len(points)} scene points; {int(mask.sum())} points are inside the selected image region.', flush=True)
-        stage = "AnyGrasp Docker inference"
-        candidates = client.infer(points, mask, DISPLAY_FRAME, stamp, base_from_camera, app.max_opening)
+        if client is None:
+            from .depth_grasp import depth_candidates
+            stage = "Depth-camera grasp"
+            candidates, info = depth_candidates(points, mask, base_from_camera, app.max_opening,
+                                                app.settings['gripper_height'])
+            print(f'Depth grasp: {info}; {len(candidates)} candidate poses.', flush=True)
+        else:
+            stage = "AnyGrasp inference"
+            candidates = client.infer(points, mask, DISPLAY_FRAME, stamp, base_from_camera, app.max_opening)
         stage = "Candidate RViz preview"
         app.verify_snapshot()
         app.publish_candidate_preview(candidates, base_from_camera)
