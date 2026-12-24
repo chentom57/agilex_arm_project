@@ -156,7 +156,7 @@ class PickUp:
             "handover_max_shift": 0.02, "handover_max_sample_age": 0.5,
             "handover_standoff": 0.10, "handover_ik_timeout": 0.1, "handover_max_plans": 4,
             "release_mode": "auto", "touch_distance": 0.06, "touch_points": 3,
-            "touch_hold_seconds": 1.0,
+            "touch_hold_seconds": 1.0, "hidden_hand_seconds": 1.5,
         }
         for name, default in defaults.items():
             self.node.declare_parameter(name, default)

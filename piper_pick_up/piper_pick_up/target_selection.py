@@ -414,13 +414,23 @@ class OperatorGUI:
         choices = (('OPEN GRIPPER / RELEASE', 'release'), ('ABORT / KEEP CLOSED', 'abort'))
         s = self.app.settings
         auto = s['release_mode'] == 'auto'
-        touch_since, last_print = None, 0.0
+        touch_since, last_print, near_at = None, 0.0, None
+        hidden_window = float(s['hidden_hand_seconds'])
         while self.action is None:
             prompt = 'AT DELIVERY | RELEASE or ABORT'
             if auto:
                 n = self.touch_count()
                 now = time.monotonic()
-                touching = n is not None and n >= s['touch_points']
+                if n is not None and n >= 1:
+                    near_at = now                   # hand seen at the object
+                # A hand gripping the object often hides itself from the camera (n unknown).
+                # Hidden right after being seen at the object counts as holding; a hand that
+                # moves away is seen with 0 points first, which clears near_at's effect.
+                hidden_holding = (n is None and near_at is not None
+                                  and now - near_at < hidden_window)
+                if n == 0:
+                    near_at = None
+                touching = (n is not None and n >= s['touch_points']) or hidden_holding
                 touch_since = (touch_since or now) if touching else None
                 held = 0.0 if touch_since is None else now - touch_since
                 prompt = (f"AUTO RELEASE | hand points on object: {'?' if n is None else n}"
@@ -429,7 +439,8 @@ class OperatorGUI:
                     last_print = now
                     print(f"Holding: hand points on the object {'unknown' if n is None else n}", flush=True)
                 if touching and held >= s['touch_hold_seconds']:
-                    print(f'A hand is holding the object ({n} hand points for {held:.1f} s): releasing.', flush=True)
+                    what = 'hand hidden behind the object' if n is None else f'{n} hand points'
+                    print(f'A hand is holding the object ({what} for {held:.1f} s): releasing.', flush=True)
                     self.action = 'release'
                     break
             event = self._pump(prompt, choices)
